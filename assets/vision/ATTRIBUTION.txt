@@ -1,0 +1,2 @@
+MoveNet Lightning: Google, distributed via https://github.com/vladmandic/movenet/tree/main/models (Apache 2.0 model).
+TensorFlow.js 4.22.0: https://github.com/tensorflow/tfjs (Apache 2.0).
