@@ -40,9 +40,9 @@ function loadPortablePose(){
     }finally{input.dispose();if(Array.isArray(output))output.forEach(x=>x.dispose());else output?.dispose();}
    };
    previous=await infer(x,y,w,h);
-   if(fullBody?!fullSkeletonInFrame(previous):shoulderScore(previous)<.43){
+   if(fullBody?!skeletonInFrame(previous):shoulderScore(previous)<.43){
     const fullFrame=await infer(0,0,size,size);
-    if(fullBody?fullSkeletonInFrame(fullFrame):shoulderScore(fullFrame)>shoulderScore(previous))previous=fullFrame;
+    if(fullBody?skeletonInFrame(fullFrame):shoulderScore(fullFrame)>shoulderScore(previous))previous=fullFrame;
    }
    return previous;
   };

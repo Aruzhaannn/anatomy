@@ -13,6 +13,13 @@ function fullSkeletonInFrame(points) {
   Math.max(points[27].y, points[28].y) < .985;
 }
 
+function skeletonInFrame(points) {
+ return Boolean(points && (
+  (skeletonLandmark(points[11]) && skeletonLandmark(points[12])) ||
+  [0, 2, 5].every(index => skeletonLandmark(points[index]))
+ ));
+}
+
 function stabilizeSkeleton(points, previous) {
  return points.map((point, index) => {
   if (!skeletonLandmark(point)) return null;
@@ -48,9 +55,16 @@ function drawPoseSkeleton(canvas, pose) {
  const line = ({x, y}) => ctx.lineTo(x, y);
  const curve = (control, end) => ctx.quadraticCurveTo(control.x, control.y, end.x, end.y);
  const shoulders = [point(11), point(12)], hips = [point(23), point(24)];
- const shoulderCenter = between(...shoulders), hipCenter = between(...hips);
- const trunk = direction(shoulderCenter, hipCenter);
- const trunkLength = distance(shoulderCenter, hipCenter);
+ const nose = point(0), eyes = [point(2), point(5)];
+ const hasShoulders = shoulders.every(Boolean), hasHips = hips.every(Boolean);
+ const shoulderCenter = hasShoulders ? between(...shoulders) : null;
+ const eyeSpan = eyes.every(Boolean) ? distance(...eyes) : 0;
+ const shoulderSpan = hasShoulders ? distance(...shoulders) : eyeSpan * 3.4;
+ const hipCenter = hasHips ? between(...hips) : null;
+ const torsoEnd = hasShoulders ? hipCenter ?? shift(shoulderCenter,
+  normal(direction(...[...shoulders].sort((a, b) => a.x - b.x))), shoulderSpan * .88) : null;
+ const trunk = torsoEnd ? direction(shoulderCenter, torsoEnd) : {x: 0, y: 1};
+ const trunkLength = torsoEnd ? distance(shoulderCenter, torsoEnd) : shoulderSpan * .88;
  const unit = Math.max(1.2, trunkLength * .023);
  const edge = 'rgba(24, 85, 119, .94)';
  const paint = (fill = 'rgba(221, 247, 255, .88)') => {
@@ -119,17 +133,20 @@ function drawPoseSkeleton(canvas, pose) {
  }
 
  // The rib cage widens and narrows with the projected shoulder and hip axes.
- const neck = shift(shoulderCenter, trunk, -trunkLength * .13);
- for (let vertebra = 0; vertebra < 17; vertebra++) {
-  const center = between(neck, hipCenter, vertebra / 17);
+ const neck = hasShoulders ? shift(shoulderCenter, trunk, -trunkLength * .13) : null;
+ if (hasShoulders) {
+ for (let vertebra = 0; vertebra < (hasHips ? 17 : 12); vertebra++) {
+  const center = between(neck, torsoEnd, vertebra / 17);
   joint(center, unit * (1.02 + vertebra * .017), Math.max(.85, trunkLength * .022));
  }
  for (let side = 0; side < 2; side++) {
   bone(shift(shoulderCenter, trunk, trunkLength * .035), shoulders[side], unit * .55);
   for (let rib = 0; rib < 12; rib++) {
    const level = .08 + rib * .045;
-   const back = between(shoulderCenter, hipCenter, level);
-   const outside = between(shoulders[side], hips[side], level);
+   const back = between(shoulderCenter, torsoEnd, level);
+   const outerHip = hasHips ? hips[side] : between(torsoEnd,
+    shift(shoulders[side], trunk, trunkLength), .67);
+   const outside = between(shoulders[side], outerHip, level);
    const flare = .56 + Math.sin((rib + 1) / 13 * Math.PI) * .44;
    const arch = between(back, outside, flare * .94);
    const end = shift(back, trunk, trunkLength * (.10 + rib * .009));
@@ -145,12 +162,14 @@ function drawPoseSkeleton(canvas, pose) {
    ctx.stroke();
   }
  }
- bone(between(shoulderCenter, hipCenter, .14), between(shoulderCenter, hipCenter, .53), unit * .73);
+ bone(between(shoulderCenter, torsoEnd, .14), between(shoulderCenter, torsoEnd, .53), unit * .73);
+ }
 
  for (let side = 0; side < 2; side++) {
   const shoulder = shoulders[side], hip = hips[side];
   const elbow = point(13 + side), wrist = point(15 + side);
   const knee = point(25 + side), ankle = point(27 + side);
+  if (hasShoulders && hasHips) {
   const outward = direction(hipCenter, hip);
   const ilium = shift(shift(hip, trunk, -trunkLength * .15), outward, unit * .9);
   const pubis = shift(hipCenter, trunk, trunkLength * .1);
@@ -162,11 +181,20 @@ function drawPoseSkeleton(canvas, pose) {
   curve(shift(hipCenter, trunk, -unit * 2), between(shoulderCenter, hipCenter, .78));
   ctx.closePath();
   paint('rgba(196, 235, 249, .83)');
-  bone(shoulder, elbow, unit * .88);
+  }
+  if (shoulder && elbow) bone(shoulder, elbow, unit * .88);
+  if (hip && knee) bone(hip, knee, unit * 1.14);
+  if (knee && ankle) {
+   doubleBone(knee, ankle, unit * .72, unit * .38);
+   joint(knee, unit * 1.25, unit * 1.5);
+   const outward = hipCenter && hip ? direction(hipCenter, hip) : normal(trunk);
+   const foot = point(31 + side) ?? shift(shift(ankle, trunk, trunkLength * .11), outward, trunkLength * .06);
+   const heel = point(29 + side) ?? ankle;
+   bone(heel, ankle, unit * .72);
+   extremity(ankle, foot, unit * 1.05, false, 0);
+  }
+  if (!elbow || !wrist) continue;
   doubleBone(elbow, wrist, unit * .54, unit * .36);
-  bone(hip, knee, unit * 1.14);
-  doubleBone(knee, ankle, unit * .72, unit * .38);
-  joint(knee, unit * 1.25, unit * 1.5);
   joint(wrist, unit * .72);
   const handAxis = direction(elbow, wrist);
   const handTip = point(19 + side) ?? shift(wrist, handAxis, trunkLength * .18);
@@ -174,23 +202,18 @@ function drawPoseSkeleton(canvas, pose) {
   const handNormal = normal(direction(wrist, handTip));
   const lateral = thumb && (thumb.x - wrist.x) * handNormal.x + (thumb.y - wrist.y) * handNormal.y < 0 ? -1 : 1;
   extremity(wrist, handTip, unit * .83, true, thumb ? lateral : (side === 0 ? -1 : 1), thumb);
-  const foot = point(31 + side) ?? shift(shift(ankle, trunk, trunkLength * .11), outward, trunkLength * .06);
-  const heel = point(29 + side) ?? ankle;
-  bone(heel, ankle, unit * .72);
-  extremity(ankle, foot, unit * 1.05, false, 0);
  }
 
  // The nose and eye line orient the skull independently of the torso.
- const nose = point(0);
- const eyes = [point(2), point(5)];
- const headSize = Math.max(unit * 6, Math.min(trunkLength * .36, distance(nose, shoulderCenter) * .87));
- const eyeSpan = eyes.every(Boolean) ? distance(...eyes) : headSize * .43;
- const radius = headSize * Math.max(.32, Math.min(.53, .27 + eyeSpan / headSize * .45));
- const down = direction(nose, shoulderCenter);
+ if (!nose || (!eyeSpan && !shoulderCenter)) return true;
+ const headSize = eyeSpan ? eyeSpan * 2.1 :
+  Math.max(unit * 6, Math.min(trunkLength * .36, distance(nose, shoulderCenter) * .87));
+ const radius = headSize * Math.max(.32, Math.min(.53, .27 + (eyeSpan || headSize * .43) / headSize * .45));
+ const down = shoulderCenter ? direction(nose, shoulderCenter) : trunk;
  const headCenter = shift(nose, down, -headSize * .27);
  const skullRoll = eyes.every(Boolean) ? Math.atan((eyes[1].y - eyes[0].y) / (eyes[1].x - eyes[0].x || .01)) : -Math.atan2(down.x, down.y);
  const jaw = shift(headCenter, down, headSize * .54);
- for (let segment = 1; segment <= 7; segment++) {
+ for (let segment = 1; neck && segment <= 7; segment++) {
   joint(between(jaw, neck, segment / 8), unit * .79, unit * .48);
  }
  ctx.save();

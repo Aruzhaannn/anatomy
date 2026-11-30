@@ -2,7 +2,7 @@
 const poseLibrary = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
 const poseModel = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 let poseSession;
-const faceModel='https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+const abdomenOrgans=['liver','stomach','kidneys','pancreas','spleen'];
 function positionPoseMarker(overlay,id,x,y){
  const marker=overlay.querySelector('[data-pose-organ="'+id+'"]');
  marker.style.left=Math.min(94,Math.max(6,x))+'%';
@@ -29,12 +29,8 @@ function showTargetOrgan(overlay,id,point){
 function chooseCameraOrgan(candidates,activeId){
  const distance=([id,p])=>Math.hypot(p.x-.5,p.y-.5)-(id===activeId ? .025 : 0);
  const ranked=Object.entries(candidates).sort((a,b)=>distance(a)-distance(b));
- const torso=ranked.find(item=>item[0]!=='brain'&&distance(item)<.4);
- const face=candidates.brain;
- if(face&&face.x>=.20&&face.x<=.80)return {id:'brain',point:face};
- if(torso)return {id:torso[0],point:torso[1]};
- if(face)return {id:'brain',point:face};
- return null;
+ const target=ranked.find(item=>item[0]==='brain'||distance(item)<.4);
+ return target?{id:target[0],point:target[1]}:null;
 }
 function organsFromTorso(shoulderA,shoulderB,hips,width,height,nose){
  // The feed is unmirrored. In the front view, the person's left is screen-right.
@@ -123,7 +119,6 @@ function stopPoseCamera() {
  cancelAnimationFrame(session.frame);
  session.stream?.getTracks().forEach(track => track.stop());
  session.detector?.close();
- session.face?.close();
 }
 
 function kidneyArRender(){
@@ -186,7 +181,7 @@ function poseModeName(mode) {
 }
 function poseModeDescription(mode) {
  return mode==='skeleton'
-  ?t('Камераға бас, қол және аяқ түгел сыйсын. Қаңқа қол мен аяқтың қимылына ілеседі.','В кадре должны быть видны голова, руки и ноги. Скелет повторяет движения тела.','Keep the head, hands and feet in frame. The skeleton follows your movements.')
+  ?t('Камерада көрінген дене бөліктеріне қаңқа қабаттасады. Тұтас қаңқаны көру үшін бас, қол және аяқ түгел кадрға сыйсын.','Скелет накладывается на видимые части тела. Чтобы увидеть его целиком, держите голову, руки и ноги в кадре.','The skeleton overlays visible body parts. For the full skeleton, keep your head, hands and feet in frame.')
   :t('Камераны бетке немесе денеге бағыттаңыз. Экран ортасына жақын бір ағза көрінеді. Белгіні басып, оның қызметін оқыңыз.','Наведите камеру на лицо или тело. Появится одна метка у центра экрана. Нажмите на неё, чтобы узнать функцию.','Aim at a face or the body. One marker appears near the center. Tap to read about its function.');
 }
 
@@ -221,75 +216,83 @@ async function startPoseCamera() {
   fitFeed();
   if(poseSession!==session)return;
   status.textContent=t('Бет пен денені анықтау іске қосылуда…','Запускается распознавание лица и тела…','Starting face and body tracking…');
-  const loadDetectors=async()=>{
+  const loadDetector=async()=>{
    const vision=await import(poseLibrary+'/vision_bundle.mjs');
    const files=await vision.FilesetResolver.forVisionTasks(poseLibrary+'/wasm');
-   const options=modelAssetPath=>({baseOptions:{modelAssetPath,delegate:'CPU'},runningMode:'VIDEO'});
-   const results=await Promise.allSettled([
-    vision.PoseLandmarker.createFromOptions(files,{...options(poseModel),numPoses:1,minPoseDetectionConfidence:.35,minPosePresenceConfidence:.35,minTrackingConfidence:.4}),
-    vision.FaceDetector.createFromOptions(files,options(faceModel))
-   ]);
-   const [detector,face]=results.map(result=>result.status==='fulfilled'?result.value:null);
-   if(poseSession!==session||session.trackingExpired){detector?.close();face?.close();return null;}
-   if(!detector&&!face)throw new Error('tracking-unavailable');
-   return {detector,face};
+   const detector=await vision.PoseLandmarker.createFromOptions(files,{
+    baseOptions:{modelAssetPath:poseModel,delegate:'CPU'},
+    runningMode:'VIDEO',numPoses:1,minPoseDetectionConfidence:.35,
+    minPosePresenceConfidence:.35,minTrackingConfidence:.4
+   });
+   if(poseSession!==session||session.trackingExpired){detector.close();return null;}
+   return detector;
   };
   let cpuOptions=null;
   let portableLoading=typeof loadPortablePose==='function';
-  if(portableLoading)loadPortablePose().then(detector=>{
+  if(portableLoading)deadline(loadPortablePose(),15000).then(detector=>{
    if(poseSession===session)session.cpuPose=detector;
-  }).finally(()=>{portableLoading=false;});
+  }).catch(()=>{}).finally(()=>{portableLoading=false;});
   let trackingLoading=true;
   loadCpuFace().then(options=>{cpuOptions=options;});
-  deadline(loadDetectors(),15000).then(trackers=>{
-   if(poseSession===session&&trackers)Object.assign(session,trackers);
+  deadline(loadDetector(),15000).then(detector=>{
+   if(poseSession===session&&detector)session.detector=detector;
   }).catch(()=>{session.trackingExpired=true;}).finally(()=>{trackingLoading=false;});
   const surface=document.createElement('canvas');
   const frame=surface.getContext('2d');
   let lastVideo=-1,lastRun=0,active=null,smooth=null,cpuFailed=false,lastSeen=0,pending=null;
-  const visible=p=>p && (p.visibility??0)>.43 && p.x>=0 && p.x<=1 && p.y>=0 && p.y<=1;
-  const inside=p=>p && p.x>.08 && p.x<.92 && p.y>.1 && p.y<.9;
+  const visible=p=>skeletonLandmark(p,.43);
+  const inside=p=>p && p.x>.04 && p.x<.96 && p.y>.045 && p.y<.96;
+  const hasShoulders=points=>skeletonLandmark(points?.[11])&&skeletonLandmark(points?.[12])&&
+   Math.hypot(points[11].x-points[12].x,points[11].y-points[12].y)>.08;
+  const hasHips=points=>visible(points?.[23])&&visible(points?.[24]);
   const lerp=(a,b,s)=>({x:a.x+(b.x-a.x)*s,y:a.y+(b.y-a.y)*s});
   const guidance=()=>session.manual==='skeleton'
    ?t('Сәл шегініңіз. Бас, қол және аяқ түгел көрінуі керек.','Отойдите немного назад. В кадр должны попасть голова, руки и ноги.','Step back until your whole body is visible.')
    :t('Камераны бетке, кеудеге немесе іштің жоғарғы бөлігіне бағыттаңыз.','Наведите камеру на лицо, грудь или верхнюю часть живота.','Aim at the face, chest, or upper abdomen.');
   const report=text=>{if(status.textContent!==text)status.textContent=text;};
-  function detect(key,method,now){
-   const detector=session[key];
+  const trackingMessage=()=>trackingLoading||portableLoading
+   ?t('Денені тану моделі жүктелуде…','Загружается модель распознавания тела…','Loading the body tracking model…')
+   :t('Денені тану іске қосылмады. Камераны өшіріп, қайта қосыңыз.','Распознавание тела не запустилось. Выключите и снова включите камеру.','Body tracking did not start. Turn the camera off and back on.');
+  function detectPose(now){
+   const detector=session.detector;
    if(!detector)return null;
-   try{return detector[method](video,now);}
+   try{return detector.detectForVideo(video,now)?.landmarks?.[0];}
    catch{
     try{
      surface.width=video.videoWidth;surface.height=video.videoHeight;
      frame.drawImage(video,0,0);
-     return detector[method](frame.getImageData(0,0,surface.width,surface.height),now+.001);
-    }catch{detector.close();session[key]=null;return null;}
+     return detector.detectForVideo(frame.getImageData(0,0,surface.width,surface.height),now+.001)?.landmarks?.[0];
+    }catch{detector.close();session.detector=null;return null;}
    }
   }
   async function tick(now){
    if(poseSession!==session)return;
    if(video.videoWidth&&video.currentTime!==lastVideo&&now-lastRun>(session.manual==='brain'||active?.id==='brain'?32:85)){
     lastRun=now;lastVideo=video.currentTime;
-    if(session.manual==='skeleton'){
+    const mode=session.manual;
+    if(mode==='skeleton'){
      showTargetOrgan(overlay);
      session.candidates={};
      active=null;smooth=null;pending=null;
-     let points=detect('detector','detectForVideo',now)?.landmarks?.[0];
+     let points=detectPose(now);
      if(!fullSkeletonInFrame(points)&&session.cpuPose){
-      try{points=await session.cpuPose(video,true);}catch{session.cpuPose=null;}
+      try{
+       const fallback=await session.cpuPose(video,true);
+       if(fullSkeletonInFrame(fallback)||!skeletonInFrame(points))points=fallback;
+      }catch{session.cpuPose=null;}
       if(poseSession!==session)return;
      }
      if(session.manual==='skeleton'){
-      if(fullSkeletonInFrame(points)){
+      if(skeletonInFrame(points)){
        session.skeletonPose=stabilizeSkeleton(points,session.skeletonPose);
        skeleton.hidden=false;
-       if(drawPoseSkeleton(skeleton,session.skeletonPose))report(t('Қаңқа дене қимылына ілеседі.','Скелет повторяет движения тела.','The skeleton is following your movements.'));
+       if(drawPoseSkeleton(skeleton,session.skeletonPose))report(fullSkeletonInFrame(points)
+        ?t('Қаңқа дене қимылына ілеседі.','Скелет повторяет движения тела.','The skeleton is following your movements.')
+        :t('Кадрдағы сүйектер көрсетіліп тұр. Толық қаңқа үшін сәл артқа шегініңіз.','Показаны кости в кадре. Отойдите назад, чтобы увидеть скелет целиком.','Visible bones are shown. Step back to see the full skeleton.'));
       }else{
        skeleton.hidden=true;
        session.skeletonPose=null;
-       report(!session.detector&&!session.cpuPose&&!trackingLoading&&!portableLoading
-        ?t('Денені анықтау іске қосылмады. Камераны қайта қосыңыз.','Распознавание тела не запустилось. Перезапустите камеру.','Body tracking could not start. Restart the camera.')
-        :guidance());
+       report(!session.detector&&!session.cpuPose?trackingMessage():guidance());
       }
      }
      session.frame=requestAnimationFrame(tick);
@@ -309,7 +312,7 @@ async function startPoseCamera() {
     }
     }
     const face=candidates.brain;
-    if(inside(face)&&(session.manual==='brain'||(!session.manual&&face.x>=.20&&face.x<=.80))){
+    if(inside(face)&&mode==='brain'&&session.manual===mode){
      session.candidates={brain:face};
      if(active?.id!=='brain')app.querySelector('.pose-detail').hidden=true;
      smooth=stableBrainPoint(active?.id==='brain'?smooth:null,face);
@@ -322,19 +325,26 @@ async function startPoseCamera() {
      session.frame=requestAnimationFrame(tick);
      return;
     }
-    let p=detect('detector','detectForVideo',now)?.landmarks?.[0];
-    if(!(visible(p?.[11])&&visible(p?.[12]))&&session.cpuPose){
-     try{const fallback=await session.cpuPose(video);if(fallback)p=fallback;}catch{session.cpuPose=null;}
+    let p=detectPose(now);
+    const needsHips=abdomenOrgans.includes(mode);
+    if(session.cpuPose&&(!hasShoulders(p)||(needsHips&&!hasHips(p)))){
+     try{
+      const fallback=await session.cpuPose(video);
+      if(hasShoulders(fallback)||!p)p=fallback;
+     }catch{session.cpuPose=null;}
      if(poseSession!==session)return;
     }
-    const shoulders=p&&[p[11],p[12]].every(point=>visible(point)||point?.visibility>.30&&inside(point))&&Math.hypot(p[11].x-p[12].x,p[11].y-p[12].y)>.10;
-    const hips=p&&visible(p[23])&&visible(p[24]);
-    if(shoulders){
+    if(session.manual!==mode){
+     session.frame=requestAnimationFrame(tick);
+     return;
+    }
+    const hips=hasHips(p);
+    if(hasShoulders(p)){
      const hipCenter=hips?lerp(p[23],p[24],.5):null;
      const torso=organsFromTorso(p[11],p[12],hipCenter,video.videoWidth,video.videoHeight,visible(p[0])?p[0]:null);
      candidates.heart=torso.heart;
      candidates.lungs=torso.lungs;
-     if(hips)for(const id of ['liver','stomach','kidneys','pancreas','spleen'])candidates[id]=torso[id];
+     if(hips||needsHips)for(const id of abdomenOrgans)candidates[id]=torso[id];
     }
     if(!candidates.brain&&p&&visible(p[0])&&visible(p[2])&&visible(p[5])){
      const pixel=point=>({x:point.x*video.videoWidth,y:point.y*video.videoHeight});
@@ -348,12 +358,14 @@ async function startPoseCamera() {
       smooth=(id==='brain'?stableBrainPoint:stablePosePoint)(active?.id===id?smooth:null,position);
       active={id,point:position};
       showTargetOrgan(overlay,id,smooth);
-      status.textContent=t('Ағза көрініп тұр. Қызметін оқу үшін оны басыңыз.','Орган отображается. Нажмите на него, чтобы узнать его функцию.','Organ visible. Tap it to learn its function.');
+      report(needsHips&&!hips
+       ?t('Ағзаның орны шамамен белгіленді. Дәлірек көрсету үшін жамбас тұсын да кадрға сыйғызыңыз.','Положение органа приблизительное. Для точного совмещения держите в кадре и таз.','The organ position is approximate. Include the hips for better alignment.')
+       :t('Ағза көрініп тұр. Қызметін оқу үшін оны басыңыз.','Орган отображается. Нажмите на него, чтобы узнать его функцию.','Organ visible. Tap it to learn its function.'));
      }else{
       active=null;smooth=null;
       showTargetOrgan(overlay);
       app.querySelector('.pose-detail').hidden=true;
-      status.textContent=guidance();
+      report(!session.detector&&!session.cpuPose&&id!=='brain'?trackingMessage():guidance());
      }
      session.frame=requestAnimationFrame(tick);
      return;
@@ -387,8 +399,8 @@ async function startPoseCamera() {
      app.querySelector('.pose-detail').hidden=true;
      status.textContent=guidance();
     }
-    if(!session.detector&&!session.face&&!session.cpuPose&&(!cpuOptions||cpuFailed)&&!trackingLoading){
-     status.textContent=t('Бет анықтау іске қосылмады. Камераны өшіріп, қайта қосыңыз.','Распознавание лица не запустилось. Перезапустите камеру.','Face tracking could not start. Restart the camera.');
+    if(!session.detector&&!session.cpuPose&&(!cpuOptions||cpuFailed)){
+     report(trackingMessage());
     }
    }
    session.frame=requestAnimationFrame(tick);
